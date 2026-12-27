@@ -1,15 +1,9 @@
-import {
-  readFile,
-  writeFile,
-  rename,
-  mkdir,
-  copyFile,
-  access,
-} from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdir, copyFile, access } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, dirname, relative, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { normalizeRuntime, pathAllowedForRuntime } from './runtime-select.mjs';
 
 async function hashFile(path) {
   const hash = createHash('sha256');
@@ -58,7 +52,7 @@ function atomicWrite(filePath, content) {
 
 // Merge-managed files have dedicated merge logic and are skipped by the
 // generic hash-based upgrade.
-const MERGE_MANAGED = new Set(['AGENTS.md', '.cursor/hooks.json']);
+const MERGE_MANAGED = new Set(['AGENTS.md', '.cursor/hooks.json', '.codex/hooks.json']);
 const UPSTREAM_SUFFIX = '.squad-upstream';
 const RETIRED_POLICIES = new Set(['remove', 'keep']);
 
@@ -76,10 +70,8 @@ function globToRegExp(glob) {
   let re = '';
   for (let i = 0; i < glob.length; i++) {
     const ch = glob[i];
-    if (ch === '*' && glob[i + 1] === '*') {
-      re += '.*';
-      i++;
-    } else if (ch === '*') re += '[^/]*';
+    if (ch === '*' && glob[i + 1] === '*') { re += '.*'; i++; }
+    else if (ch === '*') re += '[^/]*';
     else re += ch.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
   }
   return new RegExp(`^${re}$`);
@@ -92,12 +84,7 @@ export function lookupRetired(manifest, rel) {
   if (exact) return exact;
   let best = null;
   for (const e of entries) {
-    if (
-      typeof e.prefix === 'string' &&
-      rel.startsWith(e.prefix) &&
-      (!best || e.prefix.length > best.prefix.length)
-    )
-      best = e;
+    if (typeof e.prefix === 'string' && rel.startsWith(e.prefix) && (!best || e.prefix.length > best.prefix.length)) best = e;
   }
   return best;
 }
@@ -137,81 +124,47 @@ const RETIRED_ACTIONS = {
 
 // Applies the retired-file policy to one file. Returns the notice (or null)
 // and the retired_files entry to keep (or null).
-async function settleRetired(
-  targetDir,
-  rel,
-  baselineHash,
-  entry,
-  policy,
-  versionNumber,
-  isConsumerOwned,
-) {
-  const state = await classifyRetired(
-    targetDir,
-    rel,
-    baselineHash,
-    isConsumerOwned,
-  );
+async function settleRetired(targetDir, rel, baselineHash, entry, policy, versionNumber, isConsumerOwned) {
+  const state = await classifyRetired(targetDir, rel, baselineHash, isConsumerOwned);
   const reason = retiredReason(entry, versionNumber);
   const since = entry?.since || versionNumber;
-  const base = {
-    file: rel,
-    reason,
-    since,
-    decision: entry?.decision || null,
-    prefix: entry?.prefix || null,
-  };
+  const base = { file: rel, reason, since, decision: entry?.decision || null, prefix: entry?.prefix || null };
   if (state === 'consumer-owned') return { state, notice: null, keep: null };
-  if (state === 'missing')
-    return { state, notice: { ...base, kind: 'retired-missing' }, keep: null };
-  if (state === 'modified')
-    return { state, notice: { ...base, kind: 'retired-modified' }, keep: null };
+  if (state === 'missing') return { state, notice: { ...base, kind: 'retired-missing' }, keep: null };
+  if (state === 'modified') return { state, notice: { ...base, kind: 'retired-modified' }, keep: null };
   if (policy === 'remove') {
     const { unlink } = await import('node:fs/promises');
     await unlink(join(targetDir, rel));
     await pruneEmptyParents(targetDir, rel);
     return { state, notice: { ...base, kind: 'retired-removed' }, keep: null };
   }
-  return {
-    state,
-    notice: { ...base, kind: 'retired-kept' },
-    keep: { hash: baselineHash, since, reason },
-  };
+  return { state, notice: { ...base, kind: 'retired-kept' }, keep: { hash: baselineHash, since, reason } };
+}
+
+function isRetirementExempt(rel) {
+  if (rel === '.squad/MEMORY.md') return true;
+  if (rel.startsWith('.squad/memory/')) return true;
+  if (rel.startsWith('.squad/knowledge/')) return true;
+  if (rel.startsWith('.agents/skills/')) return true;
+  return false;
 }
 
 function consumerOwnedMatcher(...ownerships) {
-  const globs = ownerships.flatMap((o) =>
-    Array.isArray(o?.consumer_owned) ? o.consumer_owned : [],
-  );
+  const globs = ownerships.flatMap((o) => (Array.isArray(o?.consumer_owned) ? o.consumer_owned : []));
   const res = globs.map(globToRegExp);
   return (rel) =>
-    res.some((re) => re.test(rel)) || /(^|\/)local-[^/]*$/.test(rel);
+    isRetirementExempt(rel) || res.some((re) => re.test(rel)) || /(^|\/)local-[^/]*$/.test(rel);
 }
 
 // Lists every retired file without changing anything.
-export async function listRetired(
-  targetDir,
-  newDir,
-  version,
-  { retired = 'keep' } = {},
-) {
-  const state = JSON.parse(
-    await readFile(join(targetDir, '.squad', 'install-state.json'), 'utf8'),
-  );
+export async function listRetired(targetDir, newDir, version, { retired = 'keep' } = {}) {
+  const state = JSON.parse(await readFile(join(targetDir, '.squad', 'install-state.json'), 'utf8'));
   const newSquad = await readJsonOrNull(join(newDir, '.squad', 'squad.json'));
-  const isConsumerOwned = consumerOwnedMatcher(
-    state.ownership,
-    newSquad?.ownership,
-  );
+  const isConsumerOwned = consumerOwnedMatcher(state.ownership, newSquad?.ownership);
   const rows = [];
   const candidates = [
-    ...Object.entries(state.managed_files || {}).filter(
-      ([rel]) => !MERGE_MANAGED.has(rel),
-    ),
-    ...Object.entries(state.retired_files || {}).map(([rel, r]) => [
-      rel,
-      r.hash,
-    ]),
+    ...Object.entries(state.managed_files || {}).filter(([rel]) => !MERGE_MANAGED.has(rel)),
+    ...Object.entries(state.retired_files || {}).map(([rel, r]) => [rel, r.hash]),
   ];
   for (const [rel, hash] of candidates) {
     if (await exists(join(newDir, rel))) continue;
@@ -223,71 +176,45 @@ export async function listRetired(
 
 // Retired-only pass over install-state.json retired_files (files kept
 // earlier without consent). Needs no new release.
-export async function settleRetiredFiles(
-  targetDir,
-  { retired = 'remove' } = {},
-) {
+export async function settleRetiredFiles(targetDir, { retired = 'remove' } = {}) {
   const statePath = join(targetDir, '.squad', 'install-state.json');
   const state = JSON.parse(await readFile(statePath, 'utf8'));
-  const manifest = await readJsonOrNull(
-    join(targetDir, '.squad', 'retired.json'),
-  );
+  const manifest = await readJsonOrNull(join(targetDir, '.squad', 'retired.json'));
   const isConsumerOwned = consumerOwnedMatcher(state.ownership);
   const notices = [];
   const retiredFiles = {};
   for (const [rel, r] of Object.entries(state.retired_files || {})) {
-    const entry = lookupRetired(manifest, rel) || {
-      since: r.since,
-      reason: r.reason,
-    };
-    const res = await settleRetired(
-      targetDir,
-      rel,
-      r.hash,
-      entry,
-      retired,
-      state.version,
-      isConsumerOwned,
-    );
+    const entry = lookupRetired(manifest, rel) || { since: r.since, reason: r.reason };
+    const res = await settleRetired(targetDir, rel, r.hash, entry, retired, state.version, isConsumerOwned);
     if (res.notice) notices.push(res.notice);
     if (res.keep) retiredFiles[rel] = res.keep;
   }
-  const newState = {
-    ...state,
-    retired_files: retiredFiles,
-    updated_at: new Date().toISOString(),
-  };
+  const newState = { ...state, retired_files: retiredFiles, updated_at: new Date().toISOString() };
   await atomicWrite(statePath, JSON.stringify(newState, null, 2) + '\n');
   return { applied: [], conflicts: [], notices, ownership: state.ownership };
 }
 
-export async function upgradeManaged(
-  targetDir,
-  newDir,
-  version,
-  { retired = 'keep' } = {},
-) {
-  if (!RETIRED_POLICIES.has(retired))
-    throw new Error(`unknown retired policy: ${retired}`);
+export async function upgradeManaged(targetDir, newDir, version, { retired = 'keep', runtime } = {}) {
+  if (!RETIRED_POLICIES.has(retired)) throw new Error(`unknown retired policy: ${retired}`);
   const statePath = join(targetDir, '.squad', 'install-state.json');
   const state = JSON.parse(await readFile(statePath, 'utf8'));
+  const selectedRuntime = normalizeRuntime(runtime ?? state.runtime ?? 'cursor');
   const versionNumber = version.startsWith('v') ? version.slice(1) : version;
   const newSquad = await readJsonOrNull(join(newDir, '.squad', 'squad.json'));
   const manifest = await readJsonOrNull(join(newDir, '.squad', 'retired.json'));
-  const isConsumerOwned = consumerOwnedMatcher(
-    state.ownership,
-    newSquad?.ownership,
-  );
+  const isConsumerOwned = consumerOwnedMatcher(state.ownership, newSquad?.ownership);
   const conflicts = [];
   const applied = [];
   const notices = [];
   const retiredSet = new Set();
   const retiredFiles = {};
 
-  const newFiles = await listFiles(newDir);
-  const managedFiles = Object.keys(state.managed_files).filter(
-    (p) => !MERGE_MANAGED.has(p),
+  const newFiles = (await listFiles(newDir)).filter((abs) =>
+    pathAllowedForRuntime(relative(newDir, abs).split(sep).join('/'), selectedRuntime),
   );
+  // Still walk every previously managed path so retired adapters (e.g. .devin/)
+  // settle even when outside the selected runtime.
+  const managedFiles = Object.keys(state.managed_files).filter((p) => !MERGE_MANAGED.has(p));
   const appliedSet = new Set();
   const managedSet = new Set(managedFiles);
 
@@ -299,17 +226,14 @@ export async function upgradeManaged(
     if (!(await exists(newPath))) {
       // Retired: the new release no longer ships this file. Never a conflict.
       retiredSet.add(rel);
-      const res = await settleRetired(
-        targetDir,
-        rel,
-        oldHash,
-        lookupRetired(manifest, rel),
-        retired,
-        versionNumber,
-        isConsumerOwned,
-      );
+      const res = await settleRetired(targetDir, rel, oldHash, lookupRetired(manifest, rel), retired, versionNumber, isConsumerOwned);
       if (res.notice) notices.push(res.notice);
       if (res.keep) retiredFiles[rel] = res.keep;
+      continue;
+    }
+
+    if (!pathAllowedForRuntime(rel, selectedRuntime)) {
+      // Still shipped upstream but not selected for this runtime; leave as-is.
       continue;
     }
 
@@ -322,7 +246,7 @@ export async function upgradeManaged(
       continue;
     }
 
-    if ((await hashFile(consumerPath)) === oldHash) {
+    if (await hashFile(consumerPath) === oldHash) {
       // Consumer has not modified; safe to replace.
       await mkdir(dirname(consumerPath), { recursive: true });
       await copyFile(newPath, consumerPath);
@@ -331,7 +255,7 @@ export async function upgradeManaged(
       continue;
     }
 
-    if ((await hashFile(newPath)) === oldHash) {
+    if (await hashFile(newPath) === oldHash) {
       // Upstream unchanged; keep consumer modifications.
       continue;
     }
@@ -340,29 +264,15 @@ export async function upgradeManaged(
     // version next to it, and report the conflict. The recorded baseline hash
     // is kept, so the next upgrade still sees the consumer edit.
     await copyFile(newPath, consumerPath + UPSTREAM_SUFFIX);
-    conflicts.push({
-      file: rel,
-      reason: `modified locally and upstream; upstream version written to ${rel}${UPSTREAM_SUFFIX}`,
-    });
+    conflicts.push({ file: rel, reason: `modified locally and upstream; upstream version written to ${rel}${UPSTREAM_SUFFIX}` });
   }
 
   // Files kept by an earlier upgrade without consent. A path shipped again
   // leaves retired_files and is handled by the adoption pass below.
   for (const [rel, r] of Object.entries(state.retired_files || {})) {
     if (managedSet.has(rel) || (await exists(join(newDir, rel)))) continue;
-    const entry = lookupRetired(manifest, rel) || {
-      since: r.since,
-      reason: r.reason,
-    };
-    const res = await settleRetired(
-      targetDir,
-      rel,
-      r.hash,
-      entry,
-      retired,
-      versionNumber,
-      isConsumerOwned,
-    );
+    const entry = lookupRetired(manifest, rel) || { since: r.since, reason: r.reason };
+    const res = await settleRetired(targetDir, rel, r.hash, entry, retired, versionNumber, isConsumerOwned);
     if (res.notice) notices.push(res.notice);
     if (res.keep) retiredFiles[rel] = res.keep;
   }
@@ -386,10 +296,7 @@ export async function upgradeManaged(
       adopted.push(rel); // identical bytes already present; register as managed
     } else {
       await copyFile(abs, consumerPath + UPSTREAM_SUFFIX);
-      conflicts.push({
-        file: rel,
-        reason: `consumer file exists at new managed path; upstream version written to ${rel}${UPSTREAM_SUFFIX}`,
-      });
+      conflicts.push({ file: rel, reason: `consumer file exists at new managed path; upstream version written to ${rel}${UPSTREAM_SUFFIX}` });
     }
   }
 
@@ -398,27 +305,58 @@ export async function upgradeManaged(
   if (agentsResult.conflicts.length) conflicts.push(...agentsResult.conflicts);
   if (agentsResult.applied) applied.push('AGENTS.md');
 
-  const hooksResult = await mergeHooks(targetDir, newDir);
+  const hooksResult =
+    selectedRuntime === 'codex' ? { applied: false, conflicts: [], deleted: false } : await mergeHooks(targetDir, newDir);
   conflicts.push(...hooksResult.conflicts);
   if (hooksResult.applied) applied.push('.cursor/hooks.json');
 
+  const codexHooksResult =
+    selectedRuntime === 'cursor'
+      ? { applied: false, conflicts: [], deleted: false }
+      : await mergeCodexHooksFile(targetDir, newDir);
+  conflicts.push(...codexHooksResult.conflicts);
+  if (codexHooksResult.applied) applied.push('.codex/hooks.json');
+
+  for (const entry of manifest?.retired || []) {
+    if (!entry.path || retiredSet.has(entry.path)) continue;
+    if (isConsumerOwned(entry.path)) continue;
+    if (!(await exists(join(targetDir, entry.path)))) continue;
+    if (state.managed_files?.[entry.path] || state.retired_files?.[entry.path]) continue;
+    notices.push({
+      kind: 'untracked-retired',
+      file: entry.path,
+      reason: retiredReason(entry, versionNumber),
+      since: entry.since || versionNumber,
+      decision: entry.decision || null,
+    });
+  }
+
   // Update state
   const updatedManaged = {};
+  const hooksDeleted = { cursor: hooksResult.deleted, codex: codexHooksResult.deleted };
   for (const rel of Object.keys(state.managed_files)) {
     if (retiredSet.has(rel)) continue;
+    if (hooksDeleted.cursor && rel === '.cursor/hooks.json') continue;
+    if (hooksDeleted.codex && rel === '.codex/hooks.json') continue;
+    if (!pathAllowedForRuntime(rel, selectedRuntime) && !MERGE_MANAGED.has(rel)) {
+      // Keep prior managed hashes for adapters not in the selected runtime.
+      const consumerPath = join(targetDir, rel);
+      if (await exists(consumerPath)) updatedManaged[rel] = state.managed_files[rel];
+      continue;
+    }
     const consumerPath = join(targetDir, rel);
     if (!(await exists(consumerPath))) continue;
     // Only files actually written by this upgrade (and merge-managed files)
     // get a new baseline; kept consumer edits retain the old one.
-    updatedManaged[rel] =
-      appliedSet.has(rel) || MERGE_MANAGED.has(rel)
-        ? await hashFile(consumerPath)
-        : state.managed_files[rel];
+    updatedManaged[rel] = appliedSet.has(rel) || MERGE_MANAGED.has(rel)
+      ? await hashFile(consumerPath)
+      : state.managed_files[rel];
   }
-  if (hooksResult.applied) {
-    updatedManaged['.cursor/hooks.json'] = await hashFile(
-      join(targetDir, '.cursor', 'hooks.json'),
-    );
+  if (hooksResult.applied && !hooksResult.deleted) {
+    updatedManaged['.cursor/hooks.json'] = await hashFile(join(targetDir, '.cursor', 'hooks.json'));
+  }
+  if (codexHooksResult.applied && !codexHooksResult.deleted) {
+    updatedManaged['.codex/hooks.json'] = await hashFile(join(targetDir, '.codex', 'hooks.json'));
   }
   for (const rel of adopted) {
     updatedManaged[rel] = await hashFile(join(targetDir, rel));
@@ -428,6 +366,9 @@ export async function upgradeManaged(
     ...state,
     version: versionNumber,
     release_tag: version,
+    config_schema_version: newSquad?.config_schema_version ?? state.config_schema_version,
+    memory_schema_version: newSquad?.memory_schema_version ?? state.memory_schema_version,
+    runtime: selectedRuntime,
     managed_files: updatedManaged,
     retired_files: retiredFiles,
     ownership: newSquad?.ownership ?? state.ownership,
@@ -448,23 +389,52 @@ async function mergeAgents(targetDir, newDir, state, version) {
 
 async function mergeHooks(targetDir, newDir) {
   const newPath = join(newDir, '.cursor', 'hooks.json');
-  if (!(await exists(newPath))) return { applied: false, conflicts: [] };
   const existingPath = join(targetDir, '.cursor', 'hooks.json');
+  if (!(await exists(newPath))) {
+    const { stripCursorSquadHooks } = await import('./merge-cursor-hooks.mjs');
+    const stripped = await stripCursorSquadHooks(existingPath);
+    if (stripped.status === 'conflict') {
+      return { applied: false, deleted: false, conflicts: [{ file: '.cursor/hooks.json', reason: stripped.reason }] };
+    }
+    return { applied: Boolean(stripped.applied), deleted: Boolean(stripped.deleted), conflicts: [] };
+  }
   await mkdir(dirname(existingPath), { recursive: true });
   const { mergeCursorHooks } = await import('./merge-cursor-hooks.mjs');
   const res = await mergeCursorHooks(existingPath, newPath, existingPath);
   if (res.status === 'conflict') {
     return {
       applied: false,
-      conflicts: [
-        {
-          file: '.cursor/hooks.json',
-          reason: `${res.reason}; upstream version written to .cursor/hooks.json${UPSTREAM_SUFFIX}`,
-        },
-      ],
+      deleted: false,
+      conflicts: [{ file: '.cursor/hooks.json', reason: `${res.reason}; upstream version written to .cursor/hooks.json${UPSTREAM_SUFFIX}` }],
     };
   }
-  return { applied: true, conflicts: [] };
+  return { applied: true, deleted: false, conflicts: [] };
+}
+
+async function mergeCodexHooksFile(targetDir, newDir) {
+  const newPath = join(newDir, '.codex', 'hooks.json');
+  const existingPath = join(targetDir, '.codex', 'hooks.json');
+  if (!(await exists(newPath))) {
+    const { stripCodexSquadHooks } = await import('./merge-codex-hooks.mjs');
+    const stripped = await stripCodexSquadHooks(existingPath);
+    if (stripped.status === 'conflict') {
+      return { applied: false, deleted: false, conflicts: [{ file: '.codex/hooks.json', reason: stripped.reason }] };
+    }
+    return { applied: Boolean(stripped.applied), deleted: Boolean(stripped.deleted), conflicts: [] };
+  }
+  await mkdir(dirname(existingPath), { recursive: true });
+  const { mergeCodexHooks } = await import('./merge-codex-hooks.mjs');
+  const res = await mergeCodexHooks(existingPath, newPath, existingPath);
+  if (res.status === 'conflict') {
+    return {
+      applied: false,
+      conflicts: [{
+        file: '.codex/hooks.json',
+        reason: `${res.reason}; upstream version written to .codex/hooks.json${UPSTREAM_SUFFIX}`,
+      }],
+    };
+  }
+  return { applied: true, deleted: false, conflicts: [] };
 }
 
 const pad = (s) => s.padEnd(10);
@@ -472,17 +442,14 @@ const lcfirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
 
 function headline(n) {
   const m = /^(.*?):\s+(.*?)\.?$/.exec(n.reason || '');
-  if (n.decision && m)
-    return `XQ Squad ${n.since}: ${lcfirst(m[1])} (decision ${n.decision}: ${m[2]}).`;
-  if (n.decision)
-    return `XQ Squad ${n.since}: ${n.reason} (decision ${n.decision}).`;
+  if (n.decision && m) return `XQ Squad ${n.since}: ${lcfirst(m[1])} (decision ${n.decision}: ${m[2]}).`;
+  if (n.decision) return `XQ Squad ${n.since}: ${n.reason} (decision ${n.decision}).`;
   return `XQ Squad ${n.since}: ${n.reason}`;
 }
 
 function noticeLine(n) {
   if (n.kind === 'retired-removed') return `  ${pad('removed')}${n.file}`;
-  if (n.kind === 'retired-kept')
-    return `  ${pad('kept')}${n.file}   (unmodified; rerun update.sh with --remove-retired to delete)`;
+  if (n.kind === 'retired-kept') return `  ${pad('kept')}${n.file}   (unmodified; rerun update.sh with --remove-retired to delete)`;
   if (n.kind === 'retired-modified') {
     const why = n.decision ? `retired by ${n.decision}` : 'changed locally';
     return `  ${pad('modified')}${n.file}   (${why}; keep or delete by hand)`;
@@ -498,25 +465,14 @@ export function formatRetiredNotice(notices, ownership) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(n);
   }
-  const consumerGlobs = Array.isArray(ownership?.consumer_owned)
-    ? ownership.consumer_owned
-    : [];
+  const consumerGlobs = Array.isArray(ownership?.consumer_owned) ? ownership.consumer_owned : [];
   const blocks = [];
   for (const group of groups.values()) {
     const first = group[0];
-    const lines = [
-      headline(first),
-      'These files from your previous install are no longer shipped:',
-      ...group.map(noticeLine),
-    ];
-    const own = first.prefix
-      ? consumerGlobs.filter((g) => g.startsWith(first.prefix))
-      : [];
+    const lines = [headline(first), 'These files from your previous install are no longer shipped:', ...group.map(noticeLine)];
+    const own = first.prefix ? consumerGlobs.filter((g) => g.startsWith(first.prefix)) : [];
     if (own.length) {
-      const list =
-        own.length === 1
-          ? own[0]
-          : `${own.slice(0, -1).join(', ')} and ${own[own.length - 1]}`;
+      const list = own.length === 1 ? own[0] : `${own.slice(0, -1).join(', ')} and ${own[own.length - 1]}`;
       lines.push(`Your own ${list} files were not touched.`);
     }
     if (first.decision) lines.push('See "Upgrading from 1.x" in the README.');
@@ -526,22 +482,17 @@ export function formatRetiredNotice(notices, ownership) {
 }
 
 export function parseArgs(argv) {
-  const opts = {
-    retired: 'keep',
-    listRetired: false,
-    retiredOnly: false,
-    positional: [],
-  };
+  const opts = { retired: 'keep', listRetired: false, retiredOnly: false, runtime: undefined, positional: [] };
   for (const arg of argv) {
-    if (arg.startsWith('--retired='))
-      opts.retired = arg.slice('--retired='.length);
+    if (arg.startsWith('--retired=')) opts.retired = arg.slice('--retired='.length);
+    else if (arg.startsWith('--runtime=')) opts.runtime = arg.slice('--runtime='.length);
     else if (arg === '--list-retired') opts.listRetired = true;
     else if (arg === '--retired-only') opts.retiredOnly = true;
     else if (arg.startsWith('--')) throw new Error(`unknown option: ${arg}`);
     else opts.positional.push(arg);
   }
-  if (!RETIRED_POLICIES.has(opts.retired))
-    throw new Error(`--retired must be remove or keep, got ${opts.retired}`);
+  if (!RETIRED_POLICIES.has(opts.retired)) throw new Error(`--retired must be remove or keep, got ${opts.retired}`);
+  if (opts.runtime !== undefined) normalizeRuntime(opts.runtime);
   return opts;
 }
 
@@ -551,19 +502,14 @@ async function main() {
     opts = parseArgs(process.argv.slice(2));
   } catch (err) {
     console.error(`Error: ${err.message}`);
-    console.error(
-      'Usage: upgrade-managed.mjs <target> <newDir> <version> [--retired=remove|keep] [--list-retired]',
-    );
-    console.error(
-      '       upgrade-managed.mjs --retired-only <target> --retired=remove|keep',
-    );
+    console.error('Usage: upgrade-managed.mjs <target> <newDir> <version> [--retired=remove|keep] [--list-retired]');
+    console.error('       upgrade-managed.mjs --retired-only <target> --retired=remove|keep');
     process.exit(2);
   }
   const [targetDir, newDir, version] = opts.positional;
 
   if (opts.listRetired) {
-    for (const row of await listRetired(targetDir, newDir, version, opts))
-      console.log(JSON.stringify(row));
+    for (const row of await listRetired(targetDir, newDir, version, opts)) console.log(JSON.stringify(row));
     return;
   }
 
@@ -573,10 +519,7 @@ async function main() {
 
   if (result.conflicts.length) {
     console.error('Conflicts detected:');
-    for (const c of result.conflicts)
-      console.error(
-        `  ${c.file}${c.line ? ':' + c.line : ''} ${c.reason || ''}`,
-      );
+    for (const c of result.conflicts) console.error(`  ${c.file}${c.line ? ':' + c.line : ''} ${c.reason || ''}`);
   }
 
   if (result.applied.length) {
@@ -584,18 +527,14 @@ async function main() {
     for (const f of result.applied) console.log(`  ${f}`);
   }
 
-  if (result.notices.length)
-    console.log(formatRetiredNotice(result.notices, result.ownership));
+  if (result.notices.length) console.log(formatRetiredNotice(result.notices, result.ownership));
 
   process.exit(result.conflicts.length ? 1 : 0);
 }
 
 function isMain() {
   try {
-    return (
-      Boolean(process.argv[1]) &&
-      pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
-    );
+    return Boolean(process.argv[1]) && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
   } catch {
     return false;
   }

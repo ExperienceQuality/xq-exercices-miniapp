@@ -11,6 +11,8 @@ import { lstatSync, realpathSync, readdirSync } from 'node:fs';
 const execFileP = promisify(execFile);
 
 export const EXCLUDE_LINE = '/.squad/worktrees/';
+export const EXCLUDE_RUN_LINE = '/.squad/run/';
+export const EXCLUDE_LINES = [EXCLUDE_LINE, EXCLUDE_RUN_LINE];
 export const SCAN_CAP = 10000;
 
 export function blocked(code, message, extra = {}) {
@@ -40,15 +42,11 @@ export async function gitTry(cwd, args) {
 
 export async function gitBlob(cwd, spec) {
   try {
-    const { stdout } = await execFileP(
-      'git',
-      ['-C', cwd, 'cat-file', '-p', spec],
-      {
-        encoding: 'buffer',
-        env: GIT_ENV,
-        maxBuffer: 8 * 1024 * 1024,
-      },
-    );
+    const { stdout } = await execFileP('git', ['-C', cwd, 'cat-file', '-p', spec], {
+      encoding: 'buffer',
+      env: GIT_ENV,
+      maxBuffer: 8 * 1024 * 1024,
+    });
     return stdout;
   } catch {
     return null;
@@ -65,12 +63,7 @@ export async function resolveRepository(repositoryPath) {
 }
 
 export async function mainWorktreeRoot(repositoryPath) {
-  const out = await gitOut(repositoryPath, [
-    'worktree',
-    'list',
-    '--porcelain',
-    '-z',
-  ]);
+  const out = await gitOut(repositoryPath, ['worktree', 'list', '--porcelain', '-z']);
   const first = out.split('\0').find((t) => t.startsWith('worktree '));
   return first ? realpathSync(first.slice('worktree '.length)) : null;
 }
@@ -87,12 +80,8 @@ export async function resolveCommit(cwd, ref) {
 
 export async function branchExists(cwd, branch) {
   return (
-    (await gitTry(cwd, [
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      `refs/heads/${branch}`,
-    ])) !== null
+    (await gitTry(cwd, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branch}`])) !==
+    null
   );
 }
 
@@ -108,16 +97,8 @@ export async function findBaseSymlinkAlias(cwd, baseCommit, scope) {
       if (out && out.split('\0')[0].startsWith('120000 ')) return p;
     }
     if (entry.endsWith('/')) {
-      const out = await gitTry(cwd, [
-        'ls-tree',
-        '-r',
-        '-z',
-        baseCommit,
-        '--',
-        entry,
-      ]);
-      if (out && out.split('\0').some((l) => l.startsWith('120000 ')))
-        return entry;
+      const out = await gitTry(cwd, ['ls-tree', '-r', '-z', baseCommit, '--', entry]);
+      if (out && out.split('\0').some((l) => l.startsWith('120000 '))) return entry;
     }
   }
   return null;
@@ -215,10 +196,7 @@ export function checkExcludeShape(commonDir) {
       return blocked('RECOVERY_REQUIRED', `cannot inspect ${p}`);
     }
     if (st.isSymbolicLink() || (dir ? !st.isDirectory() : !st.isFile())) {
-      return blocked(
-        'RECOVERY_REQUIRED',
-        `${p} is not a plain ${dir ? 'directory' : 'file'}`,
-      );
+      return blocked('RECOVERY_REQUIRED', `${p} is not a plain ${dir ? 'directory' : 'file'}`);
     }
   }
   return null;
@@ -237,24 +215,19 @@ export async function ensureExcludeLine(commonDir) {
     content = await fs.readFile(excludePath, 'utf8');
   } catch (err) {
     if (err.code !== 'ENOENT') {
-      return blocked(
-        'RECOVERY_REQUIRED',
-        `cannot read exclude: ${err.message}`,
-      );
+      return blocked('RECOVERY_REQUIRED', `cannot read exclude: ${err.message}`);
     }
   }
   // Match lines regardless of LF/CRLF endings without rewriting them.
-  if (content.split('\n').some((l) => l.replace(/\r$/, '') === EXCLUDE_LINE))
-    return null;
+  const lines = content.split('\n').map((l) => l.replace(/\r$/, ''));
+  const missing = EXCLUDE_LINES.filter((line) => !lines.includes(line));
+  if (missing.length === 0) return null;
   try {
     await fs.mkdir(infoDir, { recursive: true });
     const separator = content && !content.endsWith('\n') ? '\n' : '';
-    await fs.appendFile(excludePath, separator + EXCLUDE_LINE + '\n');
+    await fs.appendFile(excludePath, separator + missing.map((l) => `${l}\n`).join(''));
   } catch (err) {
-    return blocked(
-      'RECOVERY_REQUIRED',
-      `cannot append exclude: ${err.message}`,
-    );
+    return blocked('RECOVERY_REQUIRED', `cannot append exclude: ${err.message}`);
   }
   return null;
 }

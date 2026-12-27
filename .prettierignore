@@ -1,6 +1,8 @@
 coverage/
 dist/
 node_modules/
+.squad/
+.cursor/
 reports/
 package-lock.json
 tests/fixtures/compatibility/malformed.json
