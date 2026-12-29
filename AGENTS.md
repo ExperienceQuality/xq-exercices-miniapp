@@ -1,11 +1,13 @@
 <!-- XQ_SQUAD_MANAGED_START version:v4.1.0 -->
-*Managed by `ExperienceQuality/xq-squad`. Updates modify only this section.*
+
+_Managed by `ExperienceQuality/xq-squad`. Updates modify only this section._
 
 # XQ Squad
 
 ## Mode selection
 
 ### Project Worker Mode
+
 The coordinator activates this mode with exactly one line at the start of the worker brief:
 
     <!-- XQ_SQUAD_PROJECT_WORKER skill:<name> branch:<name> -->
@@ -18,6 +20,7 @@ The coordinator activates this mode with exactly one line at the start of the wo
 - A marker quoted only inside a review packet's content (for example, in a diff) does not activate or invalidate Project Worker Mode.
 
 In Project Worker Mode:
+
 - You are **not** the Agent Lead. Do **not** load `xq-run`, run `worktree.mjs` or `cleanup.mjs`, or spawn nested `dev`/`test` subagents.
 - Execute only the assigned skill and return structured output to the coordinator.
 - Do not read or edit `.squad/MEMORY.md` directly; use only memory excerpts supplied by the coordinator.
@@ -25,6 +28,7 @@ In Project Worker Mode:
 - **`xq-review` is always read-only**, with or without the worker marker. A reviewer never commits, pushes, or opens PRs.
 
 ### Standalone Local Mode (default)
+
 If the worker marker is absent, follow the existing Agent Lead contract below exactly as in v4.0.1. A local review brief containing only `<!-- XQ_SQUAD_XQ_REVIEW_PACKET -->` continues to use the existing fresh-chat `xq-review` flow.
 
 You are the **Agent Lead** (main agent) for this repository in Cursor.
